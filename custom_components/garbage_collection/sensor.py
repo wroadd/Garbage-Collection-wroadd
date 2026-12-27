@@ -21,7 +21,6 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.restore_state import RestoreEntity
 
 from . import const, helpers
-from .calendar import EntitiesCalendarData
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -166,28 +165,19 @@ class GarbageCollection(RestoreEntity):
             manufacturer="bruxy70",
         )
 
-        # Create or add to calendar
+        # Add to the shared calendar when this sensor is visible
         if not self.hidden:
-            if const.CALENDAR_PLATFORM not in self.hass.data[const.DOMAIN]:
-                self.hass.data[const.DOMAIN][
-                    const.CALENDAR_PLATFORM
-                ] = EntitiesCalendarData(self.hass)
-                _LOGGER.debug("Creating garbage_collection calendar")
-                await self.hass.config_entries.async_forward_entry_setups(
-                    self.config_entry, [const.CALENDAR_PLATFORM]
-                )
-
-            self.hass.data[const.DOMAIN][const.CALENDAR_PLATFORM].add_entity(
-                self.entity_id
-            )
+            calendar_data = self.hass.data[const.DOMAIN].get(const.CALENDAR_PLATFORM)
+            if calendar_data is not None:
+                calendar_data.add_entity(self.entity_id)
 
     async def async_will_remove_from_hass(self) -> None:
         """When sensor is added to hassio, remove it."""
         await super().async_will_remove_from_hass()
-        del self.hass.data[const.DOMAIN][const.SENSOR_PLATFORM][self.entity_id]
-        self.hass.data[const.DOMAIN][const.CALENDAR_PLATFORM].remove_entity(
-            self.entity_id
-        )
+        self.hass.data[const.DOMAIN][const.SENSOR_PLATFORM].pop(self.entity_id, None)
+        calendar_data = self.hass.data[const.DOMAIN].get(const.CALENDAR_PLATFORM)
+        if calendar_data is not None:
+            calendar_data.remove_entity(self.entity_id)
 
     @property
     def unique_id(self) -> str:

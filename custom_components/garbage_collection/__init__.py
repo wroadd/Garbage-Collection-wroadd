@@ -11,14 +11,17 @@ import homeassistant.helpers.config_validation as cv
 import homeassistant.util.dt as dt_util
 import voluptuous as vol
 from dateutil.relativedelta import relativedelta
-from homeassistant.config_entries import ConfigEntry
+from homeassistant.config_entries import ConfigEntry, ConfigEntryState
 from homeassistant.const import ATTR_HIDDEN, CONF_ENTITIES, CONF_ENTITY_ID, WEEKDAYS
 from homeassistant.core import HomeAssistant, ServiceCall
 from homeassistant.helpers.typing import ConfigType
 
 from . import const, helpers
+from .calendar import EntitiesCalendarData
 
 MIN_TIME_BETWEEN_UPDATES = timedelta(seconds=30)
+CALENDAR_OWNER = "calendar_owner"
+CALENDAR_LOCK = "calendar_lock"
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -190,6 +193,10 @@ async def async_setup(hass: HomeAssistant, _: ConfigType) -> bool:
 
     hass.data.setdefault(const.DOMAIN, {})
     hass.data[const.DOMAIN].setdefault(const.SENSOR_PLATFORM, {})
+    hass.data[const.DOMAIN].setdefault(
+        const.CALENDAR_PLATFORM, EntitiesCalendarData(hass)
+    )
+    hass.data[const.DOMAIN].setdefault(CALENDAR_LOCK, asyncio.Lock())
     hass.services.async_register(
         const.DOMAIN,
         "collect_garbage",
@@ -217,6 +224,65 @@ async def async_setup(hass: HomeAssistant, _: ConfigType) -> bool:
     return True
 
 
+def _entry_sensor(hass: HomeAssistant, config_entry: ConfigEntry) -> Any | None:
+    """Return the sensor entity belonging to a config entry."""
+    sensors = hass.data.get(const.DOMAIN, {}).get(const.SENSOR_PLATFORM, {})
+    for sensor in sensors.values():
+        if sensor.config_entry.entry_id == config_entry.entry_id:
+            return sensor
+    return None
+
+
+def _calendar_owner_entry(hass: HomeAssistant) -> ConfigEntry | None:
+    """Return the config entry that currently owns the shared calendar."""
+    owner_id = hass.data.get(const.DOMAIN, {}).get(CALENDAR_OWNER)
+    if owner_id is None:
+        return None
+    return hass.config_entries.async_get_entry(owner_id)
+
+
+async def _async_ensure_calendar(
+    hass: HomeAssistant, preferred_entry: ConfigEntry | None = None
+) -> None:
+    """Create the shared calendar once a non-hidden sensor exists."""
+    domain_data = hass.data[const.DOMAIN]
+    async with domain_data[CALENDAR_LOCK]:
+        visible_sensors = [
+            sensor
+            for sensor in domain_data[const.SENSOR_PLATFORM].values()
+            if not sensor.hidden
+        ]
+        if not visible_sensors:
+            return
+        owner = _calendar_owner_entry(hass)
+        if owner is not None and owner.state in (
+            ConfigEntryState.LOADED,
+            ConfigEntryState.SETUP_IN_PROGRESS,
+        ):
+            return
+        calendar_entry = preferred_entry
+        preferred_sensor = (
+            _entry_sensor(hass, preferred_entry)
+            if preferred_entry is not None
+            else None
+        )
+        if (
+            calendar_entry is None
+            or preferred_sensor is None
+            or preferred_sensor.hidden
+        ):
+            calendar_entry = visible_sensors[0].config_entry
+        domain_data[CALENDAR_OWNER] = calendar_entry.entry_id
+        try:
+            await hass.config_entries.async_forward_entry_setups(
+                calendar_entry, [const.CALENDAR_PLATFORM]
+            )
+        except Exception:
+            if domain_data.get(CALENDAR_OWNER) == calendar_entry.entry_id:
+                domain_data.pop(CALENDAR_OWNER, None)
+            raise
+
+
 async def async_setup_entry(hass: HomeAssistant, config_entry: ConfigEntry) -> bool:
     """Set up this integration using UI."""
     _LOGGER.debug(
@@ -224,13 +290,36 @@ async def async_setup_entry(hass: HomeAssistant, config_entry: ConfigEntry) -> b
         config_entry.title,
         config_entry.options[const.CONF_FREQUENCY],
     )
-    config_entry.add_update_listener(update_listener)
-    # Add sensor
-    hass.async_create_task(
-        hass.config_entries.async_forward_entry_setups(
-            config_entry, [const.SENSOR_PLATFORM]
-        )
+    hass.data.setdefault(const.DOMAIN, {})
+    hass.data[const.DOMAIN].setdefault(const.SENSOR_PLATFORM, {})
+    hass.data[const.DOMAIN].setdefault(
+        const.CALENDAR_PLATFORM, EntitiesCalendarData(hass)
     )
+    hass.data[const.DOMAIN].setdefault(CALENDAR_LOCK, asyncio.Lock())
+    config_entry.async_on_unload(config_entry.add_update_listener(update_listener))
+    await hass.config_entries.async_forward_entry_setups(
+        config_entry, [const.SENSOR_PLATFORM]
+    )
+    await _async_ensure_calendar(hass, config_entry)
+    return True
+
+
+async def async_unload_entry(hass: HomeAssistant, config_entry: ConfigEntry) -> bool:
+    """Unload a config entry and keep the shared calendar if needed."""
+    domain_data = hass.data.get(const.DOMAIN, {})
+    owns_calendar = domain_data.get(CALENDAR_OWNER) == config_entry.entry_id
+    if owns_calendar:
+        if not await hass.config_entries.async_forward_entry_unload(
+            config_entry, const.CALENDAR_PLATFORM
+        ):
+            return False
+        domain_data.pop(CALENDAR_OWNER, None)
+    if not await hass.config_entries.async_forward_entry_unload(
+        config_entry, const.SENSOR_PLATFORM
+    ):
+        return False
+    if owns_calendar:
+        await _async_ensure_calendar(hass)
     return True
 
 
@@ -365,8 +454,5 @@ async def async_migrate_entry(_: HomeAssistant, config_entry: ConfigEntry) -> bo
 
 
 async def update_listener(hass: HomeAssistant, entry: ConfigEntry) -> None:
-    """Update listener - to re-create device after options update."""
-    await hass.config_entries.async_forward_entry_unload(entry, const.SENSOR_PLATFORM)
-    hass.async_add_job(
-        hass.config_entries.async_forward_entry_setup(entry, const.SENSOR_PLATFORM)
-    )
+    """Reload the config entry after options are updated."""
+    await hass.config_entries.async_reload(entry.entry_id)
